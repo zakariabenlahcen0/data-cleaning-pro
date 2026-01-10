@@ -1,0 +1,9 @@
+id,name,age,salary,department,date_joined
+1,John Doe,28,50000,IT,2022-01-15
+2,Jane Smith,,60000,HR,2021-05-20
+3,Bob Johnson,45,75000,,2020-11-10
+4,Alice Brown,29,52000,IT,2022-03-01
+5,John Doe,28,50000,IT,2022-01-15
+6,Mickey Mouse,150,1000000,Disney,1928-01-01
+7,Donald Duck,80,-5000,Disney,
+8,,25,48000,Marketing,2023-01-01
