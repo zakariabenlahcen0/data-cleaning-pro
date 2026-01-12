@@ -638,6 +638,48 @@ def clean_text(df: pd.DataFrame, column: str) -> pd.DataFrame:
     except Exception as e:
         raise RuntimeError(f"Text Cleaning failed: {str(e)}")
 
+def clean_text_custom(df: pd.DataFrame, column: str, lowercase: bool = True, 
+                      strip: bool = True, remove_punctuation: bool = True, 
+                      remove_extra_spaces: bool = True) -> pd.DataFrame:
+    """Clean text column with granular control over operations."""
+    validate_dataframe(df)
+    try:
+        df_clean = df.copy()
+        s = df_clean[column].astype(str)
+        
+        if strip:
+            s = s.str.strip()
+        
+        if lowercase:
+            s = s.str.lower()
+        
+        if remove_punctuation:
+            s = s.str.replace(r'[^\w\s]', '', regex=True)
+        
+        if remove_extra_spaces:
+            s = s.str.replace(r'\s+', ' ', regex=True)
+        
+        df_clean[column] = s
+        return df_clean
+    except Exception as e:
+        raise RuntimeError(f"Custom Text Cleaning failed: {str(e)}")
+
+def drop_columns(df: pd.DataFrame, columns: List[str]) -> pd.DataFrame:
+    """Drop specified columns from DataFrame."""
+    validate_dataframe(df)
+    try:
+        if not columns:
+            raise ValueError("No columns specified for deletion")
+        
+        # Validate all columns exist
+        missing_cols = [col for col in columns if col not in df.columns]
+        if missing_cols:
+            raise ValueError(f"Columns not found: {', '.join(missing_cols)}")
+        
+        return df.drop(columns=columns)
+    except Exception as e:
+        raise RuntimeError(f"Drop columns failed: {str(e)}")
+
 def random_sampling(df: pd.DataFrame, frac: float = 0.5) -> pd.DataFrame:
     """Random sample of DataFrame."""
     validate_dataframe(df)

@@ -30,7 +30,7 @@ from utils.cleaning import (
     power_transform, quantile_transform, log_transform, sqrt_transform,
     discretize_equal_width, discretize_equal_frequency, binarize,
     parse_datetime, extract_datetime_features,
-    clean_text,
+    clean_text, clean_text_custom, drop_columns,
     create_polynomial_features, create_interaction_features
 )
 
@@ -574,7 +574,22 @@ with tabs[6]:
         if apply_to == "Specific Columns":
             selected_cols = st.multiselect("Select Columns:", cols_with_missing, default=cols_with_missing[:1], key='multi_missing_cols')
         
-        strat = st.selectbox("Strategy:", ["Mean", "Median", "Mode", "Drop Rows", "Forward Fill"], key='sel_missing')
+        strat = st.selectbox("Strategy:", [
+            "Mean", "Median", "Mode", "Drop Rows", "Forward Fill",
+            "KNN Imputation", "MICE (Iterative)"
+        ], key='sel_missing')
+        
+        # Advanced parameters for KNN and MICE
+        knn_neighbors = 5
+        mice_iterations = 10
+        
+        if strat == "KNN Imputation":
+            st.info("📚 **KNN Imputation**: Uses K-Nearest Neighbors to estimate missing values based on similar rows.")
+            knn_neighbors = st.slider("Number of Neighbors (k):", min_value=1, max_value=20, value=5, key='knn_n')
+        
+        if strat == "MICE (Iterative)":
+            st.info("📚 **MICE**: Multivariate Imputation by Chained Equations - models each feature with missing values as a function of other features.")
+            mice_iterations = st.slider("Max Iterations:", min_value=5, max_value=50, value=10, key='mice_iter')
         
         if st.button("Apply Strategy", key='btn_miss'):
             d_old = df.copy()
@@ -585,19 +600,31 @@ with tabs[6]:
                     "Median": fill_missing_median, 
                     "Mode": fill_missing_mode, 
                     "Drop Rows": remove_missing_rows, 
-                    "Forward Fill": fill_missing_forward_fill
+                    "Forward Fill": fill_missing_forward_fill,
+                    "KNN Imputation": lambda d: fill_missing_knn(d, n_neighbors=knn_neighbors),
+                    "MICE (Iterative)": lambda d: fill_missing_iterative(d, max_iter=mice_iterations)
                 }
                 d_new = safe_apply(func_map[strat], f"Fill {strat} (All)", perform_rerun=False)
             else:
                 if selected_cols:
-                    func_map = {
-                        "Mean": fill_missing_mean_column, 
-                        "Median": fill_missing_median_column, 
-                        "Mode": fill_missing_mode_column, 
-                        "Drop Rows": remove_missing_rows_column, 
-                        "Forward Fill": fill_missing_forward_fill_column
-                    }
-                    d_new = safe_apply(func_map[strat], f"Fill {strat} ({', '.join(selected_cols)})", columns=selected_cols, perform_rerun=False)
+                    if strat in ["KNN Imputation", "MICE (Iterative)"]:
+                        # For advanced methods, we need to apply to all numeric columns
+                        st.warning("⚠️ KNN and MICE work on all numeric columns. Applying to entire dataset.")
+                        if strat == "KNN Imputation":
+                            d_new = safe_apply(lambda d: fill_missing_knn(d, n_neighbors=knn_neighbors), 
+                                             f"KNN Imputation (k={knn_neighbors})", perform_rerun=False)
+                        else:
+                            d_new = safe_apply(lambda d: fill_missing_iterative(d, max_iter=mice_iterations), 
+                                             f"MICE (iter={mice_iterations})", perform_rerun=False)
+                    else:
+                        func_map = {
+                            "Mean": fill_missing_mean_column, 
+                            "Median": fill_missing_median_column, 
+                            "Mode": fill_missing_mode_column, 
+                            "Drop Rows": remove_missing_rows_column, 
+                            "Forward Fill": fill_missing_forward_fill_column
+                        }
+                        d_new = safe_apply(func_map[strat], f"Fill {strat} ({', '.join(selected_cols)})", columns=selected_cols, perform_rerun=False)
                 else:
                     st.warning("Please select at least one column!")
                     d_new = None
@@ -711,15 +738,157 @@ with tabs[7]:
 
 # TAB 8: TRANSFORM
 with tabs[8]:
-    st.header("⚡ Transformations")
-    doc_data = DOCUMENTATION["Transform"]["operations"]
-    op = st.selectbox("Operation:", list(doc_data.keys()), key='sel_trans')
-    display_operation_docs("Transform", op)
-    if st.button("Apply Transformation", key='btn_trans'):
-        d_old = df.copy()
-        func_map = {"Log Transform": log_transform, "Power Transform": power_transform, "Quantile Transform": quantile_transform, "Sqrt Transform": sqrt_transform}
-        d_new = safe_apply(func_map[op], op, perform_rerun=False)
-        if d_new is not None: show_operation_feedback(d_old, d_new, op)
+    st.header("⚡ Transformations, Encoding & Scaling")
+    
+    # Create sub-tabs for better organization
+    transform_tabs = st.tabs(["🔄 Transformations", "🏷️ Encoding", "📏 Scaling"])
+    
+    # SUB-TAB 1: TRANSFORMATIONS
+    with transform_tabs[0]:
+        st.subheader("🔄 Data Transformations")
+        doc_data = DOCUMENTATION["Transform"]["operations"]
+        op = st.selectbox("Operation:", list(doc_data.keys()), key='sel_trans')
+        display_operation_docs("Transform", op)
+        if st.button("Apply Transformation", key='btn_trans'):
+            d_old = df.copy()
+            func_map = {"Log Transform": log_transform, "Power Transform": power_transform, "Quantile Transform": quantile_transform, "Sqrt Transform": sqrt_transform}
+            d_new = safe_apply(func_map[op], op, perform_rerun=False)
+            if d_new is not None: show_operation_feedback(d_old, d_new, op)
+    
+    # SUB-TAB 2: ENCODING
+    with transform_tabs[1]:
+        st.subheader("🏷️ Categorical Encoding")
+        st.info("💡 Encoding converts categorical (text) data into numeric format for machine learning.")
+        
+        # Get categorical columns
+        categorical_cols = df.select_dtypes(include=['object', 'category']).columns.tolist()
+        
+        if len(categorical_cols) > 0:
+            encoding_type = st.selectbox("Encoding Method:", [
+                "OneHot Encoding",
+                "Label Encoding", 
+                "Ordinal Encoding"
+            ], key='sel_encoding')
+            
+            # Documentation for each method
+            if encoding_type == "OneHot Encoding":
+                st.markdown("""
+                **OneHot Encoding**: Creates binary columns for each unique value.
+                - ✅ Best for: Nominal categories (no order), few unique values
+                - ❌ Avoid: High cardinality (many unique values)
+                - Example: Color → Color_Red, Color_Blue, Color_Green
+                """)
+            elif encoding_type == "Label Encoding":
+                st.markdown("""
+                **Label Encoding**: Assigns integer to each unique value.
+                - ✅ Best for: Ordinal categories (has order), tree-based models
+                - ⚠️ Caution: May imply false ordering
+                - Example: Size → Small=0, Medium=1, Large=2
+                """)
+            else:
+                st.markdown("""
+                **Ordinal Encoding**: Similar to Label but preserves order.
+                - ✅ Best for: Ordered categories
+                - Example: Education → High School=0, Bachelor=1, Master=2, PhD=3
+                """)
+            
+            selected_encode_cols = st.multiselect(
+                "Select Categorical Columns:", 
+                categorical_cols, 
+                default=categorical_cols[:1] if len(categorical_cols) > 0 else [],
+                key='multi_encode_cols'
+            )
+            
+            if st.button("Apply Encoding", key='btn_encode'):
+                if selected_encode_cols:
+                    d_old = df.copy()
+                    
+                    if encoding_type == "OneHot Encoding":
+                        d_new = safe_apply(onehot_encode, f"OneHot Encode ({', '.join(selected_encode_cols)})", 
+                                         columns=selected_encode_cols, perform_rerun=False)
+                    elif encoding_type == "Label Encoding":
+                        # Label encoding returns tuple, we need to handle it
+                        def apply_label_encode(d, cols):
+                            result, encoders = label_encode(d, cols)
+                            return result
+                        d_new = safe_apply(apply_label_encode, f"Label Encode ({', '.join(selected_encode_cols)})", 
+                                         cols=selected_encode_cols, perform_rerun=False)
+                    else:  # Ordinal
+                        d_new = safe_apply(ordinal_encode, f"Ordinal Encode ({', '.join(selected_encode_cols)})", 
+                                         columns=selected_encode_cols, perform_rerun=False)
+                    
+                    if d_new is not None: 
+                        show_operation_feedback(d_old, d_new, encoding_type)
+                else:
+                    st.warning("Please select at least one column!")
+        else:
+            st.warning("No categorical columns found in the dataset.")
+    
+    # SUB-TAB 3: SCALING
+    with transform_tabs[2]:
+        st.subheader("📏 Feature Scaling")
+        st.info("💡 Scaling normalizes numeric features to similar ranges for better ML performance.")
+        
+        # Get numeric columns
+        numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+        
+        if len(numeric_cols) > 0:
+            scaling_type = st.selectbox("Scaling Method:", [
+                "StandardScaler (Z-score)",
+                "MinMaxScaler (0-1)", 
+                "RobustScaler (Outlier-resistant)"
+            ], key='sel_scaling')
+            
+            # Documentation for each method
+            if scaling_type == "StandardScaler (Z-score)":
+                st.markdown("""
+                **StandardScaler**: Standardizes features to zero mean and unit variance.
+                - ✅ Best for: Normally distributed data, algorithms sensitive to scale (SVM, Neural Networks)
+                - Formula: (x - mean) / std
+                - Result: Mean=0, Std=1
+                """)
+            elif scaling_type == "MinMaxScaler (0-1)":
+                st.markdown("""
+                **MinMaxScaler**: Scales features to a fixed range [0, 1].
+                - ✅ Best for: Bounded features, Neural Networks
+                - ❌ Sensitive to: Outliers
+                - Formula: (x - min) / (max - min)
+                """)
+            else:
+                st.markdown("""
+                **RobustScaler**: Uses median and IQR, resistant to outliers.
+                - ✅ Best for: Data with outliers
+                - Formula: (x - median) / IQR
+                - Result: Robust to extreme values
+                """)
+            
+            selected_scale_cols = st.multiselect(
+                "Select Numeric Columns:", 
+                numeric_cols, 
+                default=numeric_cols[:1] if len(numeric_cols) > 0 else [],
+                key='multi_scale_cols'
+            )
+            
+            if st.button("Apply Scaling", key='btn_scale'):
+                if selected_scale_cols:
+                    d_old = df.copy()
+                    
+                    if scaling_type == "StandardScaler (Z-score)":
+                        d_new = safe_apply(standardize_scaler, f"StandardScaler ({', '.join(selected_scale_cols)})", 
+                                         columns=selected_scale_cols, perform_rerun=False)
+                    elif scaling_type == "MinMaxScaler (0-1)":
+                        d_new = safe_apply(minmax_scaler, f"MinMaxScaler ({', '.join(selected_scale_cols)})", 
+                                         columns=selected_scale_cols, perform_rerun=False)
+                    else:  # RobustScaler
+                        d_new = safe_apply(robust_scaler, f"RobustScaler ({', '.join(selected_scale_cols)})", 
+                                         columns=selected_scale_cols, perform_rerun=False)
+                    
+                    if d_new is not None: 
+                        show_operation_feedback(d_old, d_new, scaling_type)
+                else:
+                    st.warning("Please select at least one column!")
+        else:
+            st.warning("No numeric columns found in the dataset.")
 
 # TAB 9: DISCRETIZE
 with tabs[9]:
@@ -752,33 +921,159 @@ with tabs[10]:
 # TAB 11: FEAT ENG
 with tabs[11]:
     st.header("🔬 Feature Engineering")
-    doc_data = DOCUMENTATION["Feat Eng"]["operations"]
-    op = st.selectbox("Feature:", list(doc_data.keys()), key='sel_feat')
-    display_operation_docs("Feat Eng", op)
-    if op == "Interaction":
-        c1 = st.selectbox("Col A", df.select_dtypes(np.number).columns, key='c1_feat')
-        c2 = st.selectbox("Col B", df.select_dtypes(np.number).columns, key='c2_feat')
-        if st.button("Create", key='btn_feat_int'):
-            d_old = df.copy()
-            d_new = safe_apply(create_interaction_features, op, col1=c1, col2=c2, perform_rerun=False)
-            if d_new is not None: show_operation_feedback(d_old, d_new, op)
-    elif op == "Polynomial":
-        if st.button("Create Poly", key='btn_feat_poly'):
-            d_old = df.copy()
-            d_new = safe_apply(create_polynomial_features, op, perform_rerun=False)
-            if d_new is not None: show_operation_feedback(d_old, d_new, op)
+    
+    # Create sub-tabs for feature creation and column management
+    feat_tabs = st.tabs(["➕ Create Features", "🗑️ Drop Columns"])
+    
+    # SUB-TAB 1: CREATE FEATURES
+    with feat_tabs[0]:
+        st.subheader("➕ Create New Features")
+        doc_data = DOCUMENTATION["Feat Eng"]["operations"]
+        op = st.selectbox("Feature:", list(doc_data.keys()), key='sel_feat')
+        display_operation_docs("Feat Eng", op)
+        if op == "Interaction":
+            c1 = st.selectbox("Col A", df.select_dtypes(np.number).columns, key='c1_feat')
+            c2 = st.selectbox("Col B", df.select_dtypes(np.number).columns, key='c2_feat')
+            if st.button("Create", key='btn_feat_int'):
+                d_old = df.copy()
+                d_new = safe_apply(create_interaction_features, op, col1=c1, col2=c2, perform_rerun=False)
+                if d_new is not None: show_operation_feedback(d_old, d_new, op)
+        elif op == "Polynomial":
+            if st.button("Create Poly", key='btn_feat_poly'):
+                d_old = df.copy()
+                d_new = safe_apply(create_polynomial_features, op, perform_rerun=False)
+                if d_new is not None: show_operation_feedback(d_old, d_new, op)
+    
+    # SUB-TAB 2: DROP COLUMNS
+    with feat_tabs[1]:
+        st.subheader("🗑️ Drop Columns")
+        st.info("💡 Remove unwanted columns from your dataset. This is useful for removing irrelevant features or columns with too many missing values.")
+        
+        if len(df.columns) > 0:
+            st.markdown(f"**Current Dataset**: {len(df.columns)} columns, {len(df)} rows")
+            
+            # Show column info
+            col_info = []
+            for col in df.columns:
+                col_info.append({
+                    'Column': col,
+                    'Type': str(df[col].dtype),
+                    'Missing': df[col].isnull().sum(),
+                    'Missing %': f"{(df[col].isnull().sum() / len(df) * 100):.1f}%",
+                    'Unique': df[col].nunique()
+                })
+            
+            col_info_df = pd.DataFrame(col_info)
+            st.dataframe(col_info_df, use_container_width=True, hide_index=True)
+            
+            st.divider()
+            
+            # Column selection for dropping
+            cols_to_drop = st.multiselect(
+                "Select Columns to Drop:",
+                df.columns.tolist(),
+                key='multi_drop_cols',
+                help="Select one or more columns to remove from the dataset"
+            )
+            
+            if cols_to_drop:
+                st.warning(f"⚠️ You are about to drop {len(cols_to_drop)} column(s): {', '.join(cols_to_drop)}")
+                
+                col1, col2 = st.columns(2)
+                with col1:
+                    st.metric("Columns Before", len(df.columns))
+                with col2:
+                    st.metric("Columns After", len(df.columns) - len(cols_to_drop))
+            
+            if st.button("🗑️ Drop Selected Columns", key='btn_drop_cols', type='primary' if cols_to_drop else 'secondary'):
+                if cols_to_drop:
+                    d_old = df.copy()
+                    d_new = safe_apply(drop_columns, f"Drop Columns ({', '.join(cols_to_drop)})", 
+                                     columns=cols_to_drop, perform_rerun=False)
+                    if d_new is not None:
+                        show_operation_feedback(d_old, d_new, "Drop Columns")
+                else:
+                    st.warning("Please select at least one column to drop!")
+        else:
+            st.error("No columns available in the dataset.")
 
 # TAB 12: TEXT
 with tabs[12]:
-    st.header("✂️ Text")
-    doc_data = DOCUMENTATION["Text"]["operations"]
-    op = st.selectbox("Text Op:", list(doc_data.keys()), key='sel_text')
-    display_operation_docs("Text", op)
-    c = st.selectbox("Text Col:", df.select_dtypes('object').columns, key='col_text')
-    if st.button("Apply Text Clean", key='btn_text'):
-        d_old = df.copy()
-        d_new = safe_apply(clean_text, op, column=c, perform_rerun=False)
-        if d_new is not None: show_operation_feedback(d_old, d_new, op)
+    st.header("✂️ Text Cleaning")
+    
+    # Get text columns
+    text_cols = df.select_dtypes('object').columns.tolist()
+    
+    if len(text_cols) > 0:
+        st.subheader("🔧 Text Cleaning Options")
+        
+        # Create two modes: Quick Clean and Custom Clean
+        clean_mode = st.radio("Cleaning Mode:", ["Quick Clean (All Operations)", "Custom Clean (Choose Operations)"], 
+                             key='radio_text_mode', horizontal=True)
+        
+        c = st.selectbox("Text Column:", text_cols, key='col_text')
+        
+        if clean_mode == "Quick Clean (All Operations)":
+            st.info("💡 **Quick Clean** applies all operations: lowercase, strip whitespace, remove punctuation, and remove extra spaces.")
+            
+            doc_data = DOCUMENTATION["Text"]["operations"]
+            op = st.selectbox("Text Op:", list(doc_data.keys()), key='sel_text')
+            display_operation_docs("Text", op)
+            
+            if st.button("Apply Quick Clean", key='btn_text_quick'):
+                d_old = df.copy()
+                d_new = safe_apply(clean_text, op, column=c, perform_rerun=False)
+                if d_new is not None: show_operation_feedback(d_old, d_new, op)
+        
+        else:  # Custom Clean
+            st.info("💡 **Custom Clean** lets you choose which operations to apply.")
+            
+            st.markdown("**Select Operations to Apply:**")
+            col1, col2 = st.columns(2)
+            
+            with col1:
+                do_lowercase = st.checkbox("Convert to Lowercase", value=True, key='chk_lowercase',
+                                          help="Convert all text to lowercase (e.g., 'Hello' → 'hello')")
+                do_strip = st.checkbox("Strip Whitespace", value=True, key='chk_strip',
+                                      help="Remove leading and trailing spaces")
+            
+            with col2:
+                do_remove_punct = st.checkbox("Remove Punctuation", value=True, key='chk_punct',
+                                             help="Remove special characters and punctuation")
+                do_remove_spaces = st.checkbox("Remove Extra Spaces", value=True, key='chk_spaces',
+                                              help="Replace multiple spaces with single space")
+            
+            # Show preview of what will be applied
+            operations = []
+            if do_lowercase: operations.append("Lowercase")
+            if do_strip: operations.append("Strip")
+            if do_remove_punct: operations.append("Remove Punctuation")
+            if do_remove_spaces: operations.append("Remove Extra Spaces")
+            
+            if operations:
+                st.success(f"✅ Will apply: {', '.join(operations)}")
+            else:
+                st.warning("⚠️ No operations selected. Text will remain unchanged.")
+            
+            if st.button("Apply Custom Clean", key='btn_text_custom'):
+                if operations:
+                    d_old = df.copy()
+                    d_new = safe_apply(
+                        clean_text_custom, 
+                        f"Custom Text Clean ({', '.join(operations)})",
+                        column=c,
+                        lowercase=do_lowercase,
+                        strip=do_strip,
+                        remove_punctuation=do_remove_punct,
+                        remove_extra_spaces=do_remove_spaces,
+                        perform_rerun=False
+                    )
+                    if d_new is not None: 
+                        show_operation_feedback(d_old, d_new, "Custom Text Clean")
+                else:
+                    st.warning("Please select at least one operation!")
+    else:
+        st.warning("No text columns found in the dataset.")
 
 # TAB 13: DUPLICATES
 with tabs[13]:
