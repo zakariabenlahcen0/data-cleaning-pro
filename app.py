@@ -28,9 +28,10 @@ from utils.cleaning import (
     remove_duplicates,
     standardize_scaler, minmax_scaler, robust_scaler,
     power_transform, quantile_transform, log_transform, sqrt_transform,
+    power_transform_columns, quantile_transform_columns, log_transform_columns, sqrt_transform_columns,
     discretize_equal_width, discretize_equal_frequency, binarize,
     parse_datetime, extract_datetime_features,
-    clean_text, clean_text_custom, drop_columns,
+    clean_text, clean_text_custom, clean_numeric_text, drop_columns,
     create_polynomial_features, create_interaction_features
 )
 
@@ -190,6 +191,15 @@ with st.sidebar:
     if st.button("✂️ Load: Text", key='dbg_text'):
         try:
             test_df = pd.read_csv("data/text_test.csv")
+            st.session_state.df = test_df; st.session_state.original_df = test_df.copy()
+            st.session_state.history = []; st.session_state.quality_history = [calculate_data_quality_metrics(test_df)]
+            st.session_state.logger = AuditLogger()
+            st.rerun()
+        except: st.error("File not found")
+
+    if st.button("✅ Load: Boolean", key='dbg_bool'):
+        try:
+            test_df = pd.read_csv("data/boolean_test.csv")
             st.session_state.df = test_df; st.session_state.original_df = test_df.copy()
             st.session_state.history = []; st.session_state.quality_history = [calculate_data_quality_metrics(test_df)]
             st.session_state.logger = AuditLogger()
@@ -746,22 +756,61 @@ with tabs[8]:
     # SUB-TAB 1: TRANSFORMATIONS
     with transform_tabs[0]:
         st.subheader("🔄 Data Transformations")
-        doc_data = DOCUMENTATION["Transform"]["operations"]
-        op = st.selectbox("Operation:", list(doc_data.keys()), key='sel_trans')
-        display_operation_docs("Transform", op)
-        if st.button("Apply Transformation", key='btn_trans'):
-            d_old = df.copy()
-            func_map = {"Log Transform": log_transform, "Power Transform": power_transform, "Quantile Transform": quantile_transform, "Sqrt Transform": sqrt_transform}
-            d_new = safe_apply(func_map[op], op, perform_rerun=False)
-            if d_new is not None: show_operation_feedback(d_old, d_new, op)
+        st.info("💡 Transformations modify the distribution of numeric data to make it more suitable for machine learning.")
+        
+        # Get numeric columns
+        numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+        
+        if len(numeric_cols) > 0:
+            # Transformation method selection
+            doc_data = DOCUMENTATION["Transform"]["operations"]
+            op = st.selectbox("Transformation Method:", list(doc_data.keys()), key='sel_trans')
+            display_operation_docs("Transform", op)
+            
+            # Column selection
+            st.markdown("**Select Columns to Transform:**")
+            selected_transform_cols = st.multiselect(
+                "Choose numeric columns:",
+                numeric_cols,
+                default=numeric_cols[:1] if len(numeric_cols) > 0 else [],
+                key='multi_transform_cols',
+                help="Select one or more numeric columns to apply the transformation"
+            )
+            
+            if selected_transform_cols:
+                st.success(f"✅ Will transform: {', '.join(selected_transform_cols)}")
+            else:
+                st.warning("⚠️ No columns selected. Please select at least one column.")
+            
+            if st.button("Apply Transformation", key='btn_trans'):
+                if selected_transform_cols:
+                    d_old = df.copy()
+                    func_map = {
+                        "Log Transform": log_transform_columns,
+                        "Power Transform": power_transform_columns,
+                        "Quantile Transform": quantile_transform_columns,
+                        "Sqrt Transform": sqrt_transform_columns
+                    }
+                    d_new = safe_apply(
+                        func_map[op], 
+                        f"{op} ({', '.join(selected_transform_cols)})", 
+                        columns=selected_transform_cols,
+                        perform_rerun=False
+                    )
+                    if d_new is not None: 
+                        show_operation_feedback(d_old, d_new, op)
+                else:
+                    st.warning("Please select at least one column!")
+        else:
+            st.warning("No numeric columns found in the dataset.")
     
     # SUB-TAB 2: ENCODING
     with transform_tabs[1]:
         st.subheader("🏷️ Categorical Encoding")
         st.info("💡 Encoding converts categorical (text) data into numeric format for machine learning.")
         
-        # Get categorical columns
-        categorical_cols = df.select_dtypes(include=['object', 'category']).columns.tolist()
+        # Get categorical columns (including boolean)
+        categorical_cols = df.select_dtypes(include=['object', 'category', 'bool']).columns.tolist()
         
         if len(categorical_cols) > 0:
             encoding_type = st.selectbox("Encoding Method:", [
@@ -1004,12 +1053,20 @@ with tabs[12]:
     # Get text columns
     text_cols = df.select_dtypes('object').columns.tolist()
     
+    # Check if there are numeric columns that might need cleaning
+    numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+    if len(numeric_cols) > 0:
+        st.warning(f"⚠️ **Note**: {len(numeric_cols)} numeric column(s) detected. If they contain text (e.g., '70 years'), use **'Clean Numeric Text'** mode instead to preserve decimal points.")
+    
     if len(text_cols) > 0:
         st.subheader("🔧 Text Cleaning Options")
         
-        # Create two modes: Quick Clean and Custom Clean
-        clean_mode = st.radio("Cleaning Mode:", ["Quick Clean (All Operations)", "Custom Clean (Choose Operations)"], 
-                             key='radio_text_mode', horizontal=True)
+        # Create three modes: Quick Clean, Custom Clean, and Clean Numeric Text
+        clean_mode = st.radio("Cleaning Mode:", [
+            "Quick Clean (All Operations)", 
+            "Custom Clean (Choose Operations)",
+            "Clean Numeric Text (Extract Numbers)"
+        ], key='radio_text_mode', horizontal=False)
         
         c = st.selectbox("Text Column:", text_cols, key='col_text')
         
@@ -1025,29 +1082,40 @@ with tabs[12]:
                 d_new = safe_apply(clean_text, op, column=c, perform_rerun=False)
                 if d_new is not None: show_operation_feedback(d_old, d_new, op)
         
-        else:  # Custom Clean
-            st.info("💡 **Custom Clean** lets you choose which operations to apply.")
+        elif clean_mode == "Custom Clean (Choose Operations)":  # Custom Clean
+            st.info("💡 **Custom Clean** lets you choose which operations to apply individually.")
             
             st.markdown("**Select Operations to Apply:**")
-            col1, col2 = st.columns(2)
+            col1, col2, col3 = st.columns(3)
             
             with col1:
-                do_lowercase = st.checkbox("Convert to Lowercase", value=True, key='chk_lowercase',
+                st.markdown("**Basic Operations:**")
+                do_lowercase = st.checkbox("Convert to Lowercase", value=False, key='chk_lowercase',
                                           help="Convert all text to lowercase (e.g., 'Hello' → 'hello')")
-                do_strip = st.checkbox("Strip Whitespace", value=True, key='chk_strip',
+                do_strip = st.checkbox("Strip Whitespace", value=False, key='chk_strip',
                                       help="Remove leading and trailing spaces")
+                do_remove_spaces = st.checkbox("Remove Extra Spaces", value=False, key='chk_spaces',
+                                              help="Replace multiple spaces with single space")
             
             with col2:
-                do_remove_punct = st.checkbox("Remove Punctuation", value=True, key='chk_punct',
-                                             help="Remove special characters and punctuation")
-                do_remove_spaces = st.checkbox("Remove Extra Spaces", value=True, key='chk_spaces',
-                                              help="Replace multiple spaces with single space")
+                st.markdown("**Character Removal:**")
+                do_remove_punct = st.checkbox("Remove Punctuation Only", value=False, key='chk_punct',
+                                             help="Remove punctuation marks: . , ! ? ; : ' \" ( ) [ ] { } -")
+                do_remove_special = st.checkbox("Remove Special Characters", value=False, key='chk_special',
+                                               help="Remove ALL non-alphanumeric characters (keeps only letters, numbers, spaces)")
+            
+            with col3:
+                st.markdown("**Info:**")
+                st.caption("✅ **Punctuation**: Removes only common punctuation marks")
+                st.caption("✅ **Special Chars**: Removes everything except letters, numbers, and spaces")
+                st.caption("⚠️ You can select both or just one")
             
             # Show preview of what will be applied
             operations = []
             if do_lowercase: operations.append("Lowercase")
-            if do_strip: operations.append("Strip")
+            if do_strip: operations.append("Strip Whitespace")
             if do_remove_punct: operations.append("Remove Punctuation")
+            if do_remove_special: operations.append("Remove Special Characters")
             if do_remove_spaces: operations.append("Remove Extra Spaces")
             
             if operations:
@@ -1065,6 +1133,7 @@ with tabs[12]:
                         lowercase=do_lowercase,
                         strip=do_strip,
                         remove_punctuation=do_remove_punct,
+                        remove_special_chars=do_remove_special,
                         remove_extra_spaces=do_remove_spaces,
                         perform_rerun=False
                     )
@@ -1072,6 +1141,67 @@ with tabs[12]:
                         show_operation_feedback(d_old, d_new, "Custom Text Clean")
                 else:
                     st.warning("Please select at least one operation!")
+        
+        elif clean_mode == "Clean Numeric Text (Extract Numbers)":  # Clean Numeric Text (Extract Numbers)
+            st.info("💡 **Clean Numeric Text** extracts numeric values from text-contaminated columns like '70 years' → '70' or '$1,500.50' → '1500.50'")
+            
+            # Allow ALL columns (object and numeric) for this operation
+            all_cols = df.columns.tolist()
+            c = st.selectbox("Column to Clean:", all_cols, key='col_numeric_text')
+            
+            st.markdown("**Select what to remove:**")
+            col1, col2 = st.columns(2)
+            
+            with col1:
+                remove_currency = st.checkbox("Remove Currency Symbols ($, €, £)", value=True, key='chk_currency',
+                                             help="Removes $, €, £, ¥, ₹ symbols")
+                remove_units = st.checkbox("Remove Units (years, kg, m, etc.)", value=True, key='chk_units',
+                                           help="Removes common units like 'years', 'kg', 'm', 'cm', etc.")
+            
+            with col2:
+                remove_thousands = st.checkbox("Remove Thousands Separator (,)", value=True, key='chk_thousands',
+                                              help="Removes commas from numbers like 1,500 → 1500")
+            
+            # Advanced: Custom pattern
+            with st.expander("🔧 Advanced: Custom Pattern"):
+                custom_pattern = st.text_input("Custom Regex Pattern to Remove:", 
+                                               placeholder="e.g., [a-zA-Z]+",
+                                               key='txt_custom_pattern',
+                                               help="Advanced: Enter a regex pattern to remove custom text")
+            
+            # Preview
+            operations = []
+            if remove_currency: operations.append("Currency")
+            if remove_units: operations.append("Units")
+            if remove_thousands: operations.append("Thousands Sep")
+            if custom_pattern: operations.append(f"Custom: {custom_pattern}")
+            
+            if operations:
+                st.success(f"✅ Will remove: {', '.join(operations)}")
+            
+            # Example
+            st.markdown("**Examples:**")
+            st.code('''
+"70 years" → "70"
+"$1,500.50" → "1500.50"
+"25 kg" → "25"
+            ''')
+            
+            if st.button("Apply Numeric Text Cleaning", key='btn_numeric_text'):
+                d_old = df.copy()
+                d_new = safe_apply(
+                    clean_numeric_text,
+                    f"Clean Numeric Text ({c})",
+                    column=c,
+                    remove_currency=remove_currency,
+                    remove_units=remove_units,
+                    remove_thousands_sep=remove_thousands,
+                    custom_pattern=custom_pattern if custom_pattern else None,
+                    perform_rerun=False
+                )
+                if d_new is not None:
+                    show_operation_feedback(d_old, d_new, "Clean Numeric Text")
+                    st.info("💡 **Next Step**: Go to '🆔 IDs & Types' tab → 'Type Conversion' to convert this column to Numeric type")
     else:
         st.warning("No text columns found in the dataset.")
 

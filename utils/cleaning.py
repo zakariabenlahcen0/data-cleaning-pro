@@ -1,5 +1,6 @@
 import pandas as pd
 import numpy as np
+import re
 from sklearn.experimental import enable_iterative_imputer
 from sklearn.impute import KNNImputer, SimpleImputer, IterativeImputer
 from sklearn.preprocessing import (
@@ -562,6 +563,81 @@ def sqrt_transform(df: pd.DataFrame) -> pd.DataFrame:
         raise RuntimeError(f"Sqrt Transform failed: {str(e)}")
 
 # ════════════════════════════════════════════════════════════════
+# 6b. COLUMN-SPECIFIC TRANSFORMATIONS
+# ════════════════════════════════════════════════════════════════
+
+def power_transform_columns(df: pd.DataFrame, columns: List[str]) -> pd.DataFrame:
+    """Apply Power Transformer (Yeo-Johnson) to specific columns."""
+    validate_dataframe(df)
+    try:
+        if not columns:
+            return df
+        df_trans = df.copy()
+        # Filter to only numeric columns that exist
+        valid_cols = [col for col in columns if col in df.columns and pd.api.types.is_numeric_dtype(df[col])]
+        if not valid_cols:
+            return df
+        # Fill missing values in selected columns
+        if df_trans[valid_cols].isnull().any().any():
+            df_trans[valid_cols] = df_trans[valid_cols].fillna(df_trans[valid_cols].mean())
+        pt = PowerTransformer()
+        df_trans[valid_cols] = pt.fit_transform(df_trans[valid_cols])
+        return df_trans
+    except Exception as e:
+        raise RuntimeError(f"Power Transform failed: {str(e)}")
+
+def quantile_transform_columns(df: pd.DataFrame, columns: List[str]) -> pd.DataFrame:
+    """Apply Quantile Transformer to specific columns."""
+    validate_dataframe(df)
+    try:
+        if not columns:
+            return df
+        df_trans = df.copy()
+        # Filter to only numeric columns that exist
+        valid_cols = [col for col in columns if col in df.columns and pd.api.types.is_numeric_dtype(df[col])]
+        if not valid_cols:
+            return df
+        # Fill missing values in selected columns
+        if df_trans[valid_cols].isnull().any().any():
+            df_trans[valid_cols] = df_trans[valid_cols].fillna(df_trans[valid_cols].mean())
+        qt = QuantileTransformer(output_distribution='normal', random_state=42)
+        df_trans[valid_cols] = qt.fit_transform(df_trans[valid_cols])
+        return df_trans
+    except Exception as e:
+        raise RuntimeError(f"Quantile Transform failed: {str(e)}")
+
+def log_transform_columns(df: pd.DataFrame, columns: List[str]) -> pd.DataFrame:
+    """Apply Log1p Transform (safe for zeros) to specific columns."""
+    validate_dataframe(df)
+    try:
+        if not columns:
+            return df
+        df_trans = df.copy()
+        for col in columns:
+            if col in df_trans.columns and pd.api.types.is_numeric_dtype(df_trans[col]):
+                if (df_trans[col] > -1).all():
+                    df_trans[col] = np.log1p(df_trans[col])
+        return df_trans
+    except Exception as e:
+        raise RuntimeError(f"Log Transform failed: {str(e)}")
+
+def sqrt_transform_columns(df: pd.DataFrame, columns: List[str]) -> pd.DataFrame:
+    """Apply Sqrt Transform to specific columns."""
+    validate_dataframe(df)
+    try:
+        if not columns:
+            return df
+        df_trans = df.copy()
+        for col in columns:
+            if col in df_trans.columns and pd.api.types.is_numeric_dtype(df_trans[col]):
+                if (df_trans[col] >= 0).all():
+                    df_trans[col] = np.sqrt(df_trans[col])
+        return df_trans
+    except Exception as e:
+        raise RuntimeError(f"Sqrt Transform failed: {str(e)}")
+
+
+# ════════════════════════════════════════════════════════════════
 # 7. DISCRETIZATION
 # ════════════════════════════════════════════════════════════════
 
@@ -639,9 +715,18 @@ def clean_text(df: pd.DataFrame, column: str) -> pd.DataFrame:
         raise RuntimeError(f"Text Cleaning failed: {str(e)}")
 
 def clean_text_custom(df: pd.DataFrame, column: str, lowercase: bool = True, 
-                      strip: bool = True, remove_punctuation: bool = True, 
+                      strip: bool = True, remove_punctuation: bool = False,
+                      remove_special_chars: bool = False,
                       remove_extra_spaces: bool = True) -> pd.DataFrame:
-    """Clean text column with granular control over operations."""
+    """Clean text column with granular control over operations.
+    
+    Args:
+        lowercase: Convert to lowercase
+        strip: Remove leading/trailing whitespace
+        remove_punctuation: Remove punctuation only (.,!?;:'"-)
+        remove_special_chars: Remove all non-alphanumeric characters except spaces
+        remove_extra_spaces: Replace multiple spaces with single space
+    """
     validate_dataframe(df)
     try:
         df_clean = df.copy()
@@ -654,6 +739,11 @@ def clean_text_custom(df: pd.DataFrame, column: str, lowercase: bool = True,
             s = s.str.lower()
         
         if remove_punctuation:
+            # Remove common punctuation marks only
+            s = s.str.replace(r'[.,!?;:\'"()\[\]{}\-]', '', regex=True)
+        
+        if remove_special_chars:
+            # Remove all non-alphanumeric characters except spaces
             s = s.str.replace(r'[^\w\s]', '', regex=True)
         
         if remove_extra_spaces:
@@ -663,6 +753,59 @@ def clean_text_custom(df: pd.DataFrame, column: str, lowercase: bool = True,
         return df_clean
     except Exception as e:
         raise RuntimeError(f"Custom Text Cleaning failed: {str(e)}")
+
+def clean_numeric_text(df: pd.DataFrame, column: str, 
+                       remove_currency: bool = True,
+                       remove_units: bool = True,
+                       remove_thousands_sep: bool = True,
+                       custom_pattern: str = None) -> pd.DataFrame:
+    """Clean text from columns containing numeric values with text.
+    
+    This function is designed for columns like "70 years", "$1,500.50", "25kg"
+    where you want to extract the numeric part while preserving decimal points.
+    
+    Args:
+        column: Column to clean
+        remove_currency: Remove currency symbols ($, €, £, etc.)
+        remove_units: Remove common units (years, kg, m, cm, etc.)
+        remove_thousands_sep: Remove thousands separators (,)
+        custom_pattern: Custom regex pattern to remove (advanced)
+    
+    Returns:
+        DataFrame with cleaned column (still as string, ready for numeric conversion)
+    """
+    validate_dataframe(df)
+    try:
+        df_clean = df.copy()
+        s = df_clean[column].astype(str)
+        
+        # Remove currency symbols
+        if remove_currency:
+            s = s.str.replace(r'[$€£¥₹]', '', regex=True)
+        
+        # Remove common units (preserving numbers and decimal points)
+        if remove_units:
+            # Common units: years, year, kg, g, m, cm, mm, km, etc.
+            s = s.str.replace(r'\s*(years?|months?|days?|hours?|minutes?|seconds?)\s*', '', regex=True, flags=re.IGNORECASE)
+            s = s.str.replace(r'\s*(kg|g|mg|lb|oz|m|cm|mm|km|ft|in)\s*', '', regex=True, flags=re.IGNORECASE)
+        
+        # Remove thousands separators
+        if remove_thousands_sep:
+            s = s.str.replace(',', '', regex=False)
+        
+        # Apply custom pattern if provided
+        if custom_pattern:
+            s = s.str.replace(custom_pattern, '', regex=True)
+        
+        # Clean up extra spaces
+        s = s.str.strip()
+        s = s.str.replace(r'\s+', ' ', regex=True)
+        
+        df_clean[column] = s
+        return df_clean
+    except Exception as e:
+        raise RuntimeError(f"Numeric Text Cleaning failed: {str(e)}")
+
 
 def drop_columns(df: pd.DataFrame, columns: List[str]) -> pd.DataFrame:
     """Drop specified columns from DataFrame."""
